@@ -603,7 +603,7 @@ class Client extends EventEmitter {
             this._ownsBrowser = true;
             const pages = await browser.pages();
             const providerOrigin = new URL(WhatsWebURL).origin;
-            page = pages.find((tab) => new URL(tab.url()).origin === providerOrigin)
+            page = pages.find((tab) => tab.url().startsWith(providerOrigin + '/'))
                 ?? pages.find((tab) => tab.url() === 'about:blank')
                 ?? await browser.newPage();
         }
