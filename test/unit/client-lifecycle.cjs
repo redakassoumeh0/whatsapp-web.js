@@ -135,3 +135,41 @@ test('cancelling a stream before any read releases the browser handle', async ()
     await closed;
     assert.deepEqual(state(), { disposed: 1, reads: 0 });
 });
+
+test('aborting during provider acquisition waits for the handle and then disposes it', async () => {
+    const { message, state } = media();
+    const controller = new AbortController();
+    const acquire = message.client.pupPage.evaluateHandle;
+    let release;
+    message.client.pupPage.evaluateHandle = () => new Promise((resolve) => { release = resolve; });
+    const pending = message.downloadMediaStream({ signal: controller.signal });
+    controller.abort();
+    assert.deepEqual(state(), { disposed: 0, reads: 0 });
+    release(await acquire());
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.deepEqual(state(), { disposed: 1, reads: 0 });
+});
+
+test('a client can be explicitly initialized again after pending shutdown', async (t) => {
+    const client = new Client();
+    let launches = 0;
+    let closes = 0;
+    const releases = [];
+    t.mock.method(puppeteer, 'launch', () => {
+        launches++;
+        return new Promise((resolve) => releases.push(resolve));
+    });
+    const initial = client.initialize();
+    await nextTurn();
+    await client.destroy();
+    const restarted = client.initialize();
+    assert.equal(launches, 1);
+    releases[0]({ close: async () => { closes++; } });
+    await initial;
+    await nextTurn();
+    assert.equal(launches, 2);
+    await client.destroy();
+    releases[1]({ close: async () => { closes++; } });
+    await restarted;
+    assert.equal(closes, 2);
+});
