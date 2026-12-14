@@ -541,7 +541,25 @@ class Client extends EventEmitter {
      * Sets up events and requirements, kicks off authentication request
      */
     initialize() {
-        if (this._stopping) return Promise.reject(new Error('Client has been destroyed'));
+        if (this._destruction) {
+            const previous = this._initialization;
+            return this._destruction.then(async () => {
+                // A launch that finished after destroy still owns its browser.
+                if (previous) await previous.catch(() => {
+                    // The previous initialize caller receives the startup error.
+                });
+                if (this._initialization === previous && this._stopping) {
+                    this._stopping = false;
+                    this._destruction = null;
+                    this._initialization = null;
+                    this._authRestarted = false;
+                    this._navigationTask = null;
+                    this._injectAbort = null;
+                    this._readyTask = null;
+                }
+                return this.initialize();
+            });
+        }
         this._initialization ??= this._initialize().catch(async (error) => {
             try {
                 await this.destroy();
