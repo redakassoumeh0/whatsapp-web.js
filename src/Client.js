@@ -322,7 +322,7 @@ class Client extends EventEmitter {
                 'onAppStateHasSyncedEvent',
                 () => this._runLifecycleTask(async () => {
                     const signal = this._injectAbort?.signal;
-                    if (signal?.aborted || this._readyTask === signal) return;
+                    if (!signal || signal.aborted || this._readyTask === signal) return;
                     this._readyTask = signal;
                     this.emit('lifecycle', 'provider-initialization');
                     const authEventPayload =
@@ -335,7 +335,7 @@ class Client extends EventEmitter {
                     this.emit(Events.AUTHENTICATED, authEventPayload);
 
                     const injected = await this.pupPage.evaluate(async () => {
-                        return typeof window.WWebJS !== 'undefined';
+                        return window._wwjsEventsAttached === true;
                     });
 
                     if (!injected) {
@@ -397,6 +397,7 @@ class Client extends EventEmitter {
                      * @event Client#ready
                      */
                     if (signal?.aborted || this._stopping) return;
+                    this._hasEmittedReady = true;
                     this.emit(Events.READY);
                     await this.authStrategy.afterAuthReady();
                 }),
@@ -506,9 +507,8 @@ class Client extends EventEmitter {
                 // Atomic hasSynced check in the same synchronous block as listener registration.
                 // If hasSynced is already true, Backbone won't fire change:hasSynced (no transition).
                 // If hasSynced is false, the listener above will catch the future transition.
-                const storeInjected = typeof window.WWebJS !== 'undefined';
                 const synced = loginRoute ? Socket.isMainStreamReadyMd : Socket.hasSynced;
-                if (synced === true && !storeInjected) {
+                if (synced === true) {
                     window.onAppStateHasSyncedEvent();
                 }
             });
@@ -570,6 +570,7 @@ class Client extends EventEmitter {
     }
 
     async _initialize() {
+        this._hasEmittedReady = false;
         this.emit('lifecycle', 'browser-launch');
         let /**
              * @type {puppeteer.Browser}
@@ -698,7 +699,10 @@ class Client extends EventEmitter {
                             this.lastLoggedOut = false;
                         }
                         if (revision !== this._navigationRevision || this._stopping) return;
-                        if (!isLogout && await page.evaluate(() => typeof window.WWebJS !== 'undefined')) return;
+                        if (!isLogout && this._hasEmittedReady
+                            && await page.evaluate(() => window._wwjsEventsAttached === true)) return;
+                        if (revision !== this._navigationRevision || this._stopping) return;
+                        this._hasEmittedReady = false;
                         await this.inject();
                     }, () => revision === this._navigationRevision);
                 });
@@ -1219,6 +1223,7 @@ class Client extends EventEmitter {
         );
 
         await this.pupPage.evaluate(() => {
+            if (window._wwjsEventsAttached) return;
             const { Msg, Chat } = window.require('WAWebCollections');
             const AppState = window.require('WAWebSocketModel').Socket;
 
@@ -1434,6 +1439,7 @@ class Client extends EventEmitter {
                     return origFunction.apply(module, args);
                 },
             );
+            window._wwjsEventsAttached = true;
         });
     }
 

@@ -173,3 +173,22 @@ test('a client can be explicitly initialized again after pending shutdown', asyn
     await restarted;
     assert.equal(closes, 2);
 });
+
+test('navigation must reinject when browser globals exist but readiness was interrupted', async () => {
+    const client = new Client();
+    const page = new EventEmitter();
+    page.evaluate = async () => true;
+    client.pupPage = page;
+    let injections = 0;
+    client.inject = async () => { injections++; };
+    client._registerFramenavigatedHandler();
+    const frame = { parentFrame: () => null, url: () => 'https://web.whatsapp.com/' };
+    page.emit('framenavigated', frame);
+    await client._navigationTask;
+    assert.equal(injections, 1);
+    client._hasEmittedReady = true;
+    page.emit('framenavigated', frame);
+    await client._navigationTask;
+    assert.equal(injections, 1);
+    await client.destroy();
+});
