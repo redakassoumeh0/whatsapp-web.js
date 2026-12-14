@@ -640,6 +640,7 @@ class Client extends EventEmitter {
         // interrupts inject, the handler triggers a fresh inject.
         if (this._stopping) return;
         this._registerFramenavigatedHandler();
+        this.emit('lifecycle', 'web-client-loading');
 
         await this.inject();
     }

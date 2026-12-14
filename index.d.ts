@@ -387,7 +387,7 @@ declare namespace WAWebJS {
 
         /** Emitted when there has been an error while trying to restore an existing session */
         on(event: 'lifecycle', listener: (
-            stage: 'browser-launch' | 'page-navigation' | 'authentication-required' | 'provider-initialization',
+            stage: 'browser-launch' | 'page-navigation' | 'web-client-loading' | 'authentication-required' | 'provider-initialization',
         ) => void): this;
         on(event: 'lifecycle_error', listener: (error: Error) => void): this;
         on(event: 'auth_failure', listener: (message: string) => void): this;
