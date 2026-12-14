@@ -1674,6 +1674,8 @@ declare namespace WAWebJS {
     export interface MediaStreamOptions {
         /** Size in bytes of each chunk read from the browser (default 10MB) */
         chunkSize?: number;
+        /** Cancels chunk delivery. Pending provider blob acquisition may still finish. */
+        signal?: AbortSignal;
     }
 
     /** Result of downloadMediaStream: a Readable stream with media metadata */

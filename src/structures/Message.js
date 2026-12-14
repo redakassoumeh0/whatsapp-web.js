@@ -544,9 +544,14 @@ class Message extends Base {
      * Like downloadMedia(), but returns a Readable stream instead of loading the entire file into memory.
      * @param {Object} [options]
      * @param {number} [options.chunkSize=10485760] Size in bytes of each chunk read from the browser (default 10MB)
+     * @param {AbortSignal} [options.signal] Stops reading chunks; the provider's pending blob fetch may still finish
      * @returns {Promise<MessageMediaStream|undefined>} undefined if media is unavailable
      */
-    async downloadMediaStream({ chunkSize = 10 * 1024 * 1024 } = {}) {
+    async downloadMediaStream({ chunkSize = 10 * 1024 * 1024, signal } = {}) {
+        if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
+            throw new RangeError('chunkSize must be a positive safe integer');
+        }
+        signal?.throwIfAborted();
         if (!this.hasMedia) return undefined;
 
         const blobHandle = await this.client.pupPage.evaluateHandle(
@@ -557,9 +562,16 @@ class Message extends Base {
             this.id._serialized,
         );
 
-        let metadata;
+        let released = false;
+        async function release() {
+            if (released) return;
+            released = true;
+            await blobHandle.dispose();
+        }
+
         try {
-            metadata = await blobHandle.evaluate((blob, msgId) => {
+            signal?.throwIfAborted();
+            const metadata = await blobHandle.evaluate((blob, msgId) => {
                 if (!blob) return null;
                 const msg = window.require('WAWebCollections').Msg.get(msgId);
                 return {
@@ -569,36 +581,51 @@ class Message extends Base {
                     filesize: msg?.size,
                 };
             }, this.id._serialized);
-        } catch (err) {
-            await blobHandle.dispose().catch(() => {});
-            throw err;
-        }
-        if (!metadata) {
-            await blobHandle.dispose().catch(() => {});
-            return undefined;
-        }
+            signal?.throwIfAborted();
+            if (!metadata) {
+                await release();
+                return undefined;
+            }
 
-        const { blobSize, ...rest } = metadata;
-
-        async function* readChunks() {
-            try {
+            const { blobSize, ...rest } = metadata;
+            async function* readChunks() {
                 for (let offset = 0; offset < blobSize; offset += chunkSize) {
+                    signal?.throwIfAborted();
                     const base64 = await blobHandle.evaluate(
-                        async (blob, s, e) =>
+                        async (blob, start, end) =>
                             window.WWebJS.arrayBufferToBase64Async(
-                                await blob.slice(s, e).arrayBuffer(),
+                                await blob.slice(start, end).arrayBuffer(),
                             ),
                         offset,
                         offset + chunkSize,
                     );
+                    signal?.throwIfAborted();
                     yield Buffer.from(base64, 'base64');
                 }
-            } finally {
-                await blobHandle.dispose().catch(() => {});
             }
+            const stream = Readable.from(readChunks(), {
+                objectMode: false,
+                highWaterMark: chunkSize,
+                signal,
+            });
+            const destroyStream = stream._destroy;
+            stream._destroy = function (error, callback) {
+                destroyStream.call(this, error, (readError) => {
+                    release().then(
+                        () => callback(readError),
+                        (releaseError) => callback(readError ?? releaseError),
+                    );
+                });
+            };
+            return { stream, ...rest };
+        } catch (error) {
+            try {
+                await release();
+            } catch (releaseError) {
+                throw new AggregateError([error, releaseError], 'Media handle cleanup failed');
+            }
+            throw error;
         }
-
-        return { stream: Readable.from(readChunks()), ...rest };
     }
 
     /**
