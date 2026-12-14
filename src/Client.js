@@ -545,9 +545,7 @@ class Client extends EventEmitter {
             const previous = this._initialization;
             return this._destruction.then(async () => {
                 // A launch that finished after destroy still owns its browser.
-                if (previous) await previous.catch(() => {
-                    // The previous initialize caller receives the startup error.
-                });
+                if (previous) await Promise.allSettled([previous]);
                 if (this._initialization === previous && this._stopping) {
                     this._stopping = false;
                     this._destruction = null;
