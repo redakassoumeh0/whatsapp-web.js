@@ -453,7 +453,7 @@ class Client extends EventEmitter {
                     ],
                 ];
                 const loginRoute =
-                    window.location.pathname.startsWith('/login');
+                    /^\/login(?:\/|$)/.test(window.location.pathname);
                 let Socket = null;
                 if (loginRoute) {
                     Socket = window.require(
@@ -579,11 +579,10 @@ class Client extends EventEmitter {
             if (this._stopping) return browser.disconnect();
             this.pupBrowser = browser;
             this._ownsBrowser = false;
-            page = await browser.newPage();
-            if (this._stopping) {
-                if (browser.isConnected()) await page.close();
-                return;
-            }
+            this._pendingPage = browser.newPage();
+            page = await this._pendingPage;
+            if (this._stopping) return;
+            this._pendingPage = null;
         } else {
             const browserArgs = [...(puppeteerOpts.args || [])];
             if (
@@ -602,7 +601,10 @@ class Client extends EventEmitter {
             if (this._stopping) return browser.close();
             this.pupBrowser = browser;
             this._ownsBrowser = true;
-            page = (await browser.pages()).find((tab) => tab.url() === 'about:blank')
+            const pages = await browser.pages();
+            const providerOrigin = new URL(WhatsWebURL).origin;
+            page = pages.find((tab) => new URL(tab.url()).origin === providerOrigin)
+                ?? pages.find((tab) => tab.url() === 'about:blank')
                 ?? await browser.newPage();
         }
 
@@ -611,6 +613,12 @@ class Client extends EventEmitter {
         browser.once('disconnected', () => {
             if (!this._stopping && this.pupBrowser === browser) {
                 this.emit(Events.DISCONNECTED, 'BROWSER_DISCONNECTED');
+            }
+        });
+
+        page.once('close', () => {
+            if (!this._stopping && this.pupPage === page) {
+                this.emit(Events.DISCONNECTED, 'PAGE_CLOSED');
             }
         });
 
@@ -1461,6 +1469,8 @@ class Client extends EventEmitter {
         this._navigationRevision = (this._navigationRevision ?? 0) + 1;
         const browser = this.pupBrowser;
         const page = this.pupPage;
+        const pendingPage = this._pendingPage;
+        this._pendingPage = null;
         if (this._navigationHandler) page?.off('framenavigated', this._navigationHandler);
         this._framenavigatedRegistered = false;
         this.pupBrowser = null;
@@ -1469,7 +1479,8 @@ class Client extends EventEmitter {
         if (this._ownsBrowser) await browser.close();
         else {
             try {
-                if (page && !page.isClosed()) await page.close();
+                const ownedPage = page ?? await pendingPage;
+                if (ownedPage && !ownedPage.isClosed()) await ownedPage.close();
             } finally {
                 browser.disconnect();
             }
