@@ -386,6 +386,10 @@ declare namespace WAWebJS {
         on(event: string, listener: (...args: any) => void): this;
 
         /** Emitted when there has been an error while trying to restore an existing session */
+        on(event: 'lifecycle', listener: (
+            stage: 'browser-launch' | 'page-navigation' | 'authentication-required' | 'provider-initialization',
+        ) => void): this;
+        on(event: 'lifecycle_error', listener: (error: Error) => void): this;
         on(event: 'auth_failure', listener: (message: string) => void): this;
 
         /** Emitted when authentication is successful */
@@ -706,6 +710,10 @@ declare namespace WAWebJS {
         /** Timeout for authentication selector in puppeteer
          * @default 0 */
         authTimeoutMs?: number;
+        /** Maximum time for native login readiness. Defaults to 180000. */
+        pairingTimeoutMs?: number;
+        /** Maximum time for initial page navigation. Defaults to 30000. */
+        navigationTimeoutMs?: number;
         /** function to be evaluated On New Document
          * @default undefined */
         evalOnNewDoc?: Function;
