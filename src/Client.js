@@ -35,7 +35,11 @@ const {
     ScheduledEvent,
 } = require('./structures');
 const NoAuth = require('./authStrategies/NoAuth');
-const { exposeFunctionIfAbsent } = require('./util/Puppeteer');
+const {
+    exposeFunctionIfAbsent: registerDocumentBinding,
+    registrationMethod,
+} = require('./util/Puppeteer');
+const { bindingTrace } = require('./util/BindingTrace');
 
 async function lifecycleWait(phase, action) {
     try {
@@ -155,6 +159,7 @@ class Client extends EventEmitter {
             task: Promise.resolve(),
         };
         this._syncState = state;
+        const exposeFunctionIfAbsent = this._documentBindings(generation);
 
         try {
             const authTimeout = this.options.authTimeoutMs || 30000;
@@ -176,6 +181,10 @@ class Client extends EventEmitter {
                 ),
             );
             await debug.dispose();
+            if (abort.signal.aborted) return;
+            await page.evaluate((generation) => {
+                window._wwjsInjectionGeneration = generation;
+            }, generation);
             if (abort.signal.aborted) return;
             await this.setDeviceName(
                 this.options.deviceName,
@@ -252,7 +261,7 @@ class Client extends EventEmitter {
                     let qrRetries = 0;
 
                     await exposeFunctionIfAbsent(
-                        this.pupPage,
+                        page,
                         'onQRChangedEvent',
                         async (documentGeneration, qr) => {
                             if (
@@ -281,6 +290,7 @@ class Client extends EventEmitter {
                         },
                     );
 
+                    if (abort.signal.aborted) return;
                     await page.evaluate(
                         async (nativeLogin, documentGeneration) => {
                             // The native login page can own QR rendering before the
@@ -374,7 +384,7 @@ class Client extends EventEmitter {
 
             if (abort.signal.aborted) return;
             await exposeFunctionIfAbsent(
-                this.pupPage,
+                page,
                 'onAuthAppStateChangedEvent',
                 (documentGeneration, socketState) =>
                     this._runLifecycleTask(async () => {
@@ -400,7 +410,7 @@ class Client extends EventEmitter {
             );
             state.lastPercent = null;
             await exposeFunctionIfAbsent(
-                this.pupPage,
+                page,
                 'onOfflineProgressUpdateEvent',
                 async (documentGeneration, percent) => {
                     const current = this._syncState;
@@ -415,7 +425,7 @@ class Client extends EventEmitter {
                 },
             );
             await exposeFunctionIfAbsent(
-                this.pupPage,
+                page,
                 'onLogoutEvent',
                 async (documentGeneration) => {
                     const current = this._syncState;
@@ -431,8 +441,10 @@ class Client extends EventEmitter {
                 },
             );
             if (abort.signal.aborted) return;
+            if (abort.signal.aborted) return;
             await page.evaluate((documentGeneration) => {
-                window._wwjsInjectionGeneration = documentGeneration;
+                if (window._wwjsInjectionGeneration !== documentGeneration)
+                    return;
                 const Cmd = window.require('WAWebCmd').Cmd;
 
                 let listeners = [
@@ -592,7 +604,10 @@ class Client extends EventEmitter {
         if (!current()) return;
 
         const attached = await page.evaluate(
-            () => window._wwjsEventsAttached === true,
+            (generation) =>
+                window._wwjsInjectionGeneration === generation &&
+                window._wwjsEventsAttached === true,
+            generation,
         );
         if (!current()) return;
         if (!attached) {
@@ -636,6 +651,43 @@ class Client extends EventEmitter {
         if (current()) await this.authStrategy.afterAuthReady();
     }
 
+    _documentBindings(generation) {
+        const controller = this._injectAbort;
+        const bindingRevision = this._navigationRevision ?? 0;
+        return (page, name, fn) => {
+            const document = {
+                generation,
+                current: () =>
+                    !this._stopping &&
+                    page === this.pupPage &&
+                    generation === this._injectGeneration &&
+                    !controller?.signal.aborted,
+            };
+            const trace = this._bindingTrace;
+            const caller = new Error().stack
+                ?.split('\n')[2]
+                ?.replaceAll('\\', '/');
+            const site = /\/src\/Client\.js:(\d+:\d+)/.exec(caller)?.[1];
+            return registerDocumentBinding(
+                page,
+                name,
+                fn,
+                document,
+                (kind, error) =>
+                    trace?.record(kind, {
+                        operation:
+                            kind === 'activation-failed'
+                                ? 'activateBinding'
+                                : 'exposeFunction',
+                        method: registrationMethod(error),
+                        site: site ? 'src/Client.js:' + site : undefined,
+                        bindingGeneration: generation,
+                        bindingRevision,
+                    }),
+            );
+        };
+    }
+
     _runLifecycleTask(
         task,
         current = () => true,
@@ -660,6 +712,7 @@ class Client extends EventEmitter {
                                   ? reason
                                   : 'Client lifecycle task failed',
                           );
+                this._bindingTrace?.record('lifecycle-error');
                 if (this.listenerCount('lifecycle_error')) {
                     this.emit('lifecycle_error', error);
                 } else {
@@ -761,6 +814,10 @@ class Client extends EventEmitter {
 
         if (this._stopping) return;
         this.pupPage = page;
+        this._bindingTrace = bindingTrace(browser, page, () => ({
+            generation: this._injectGeneration ?? 0,
+            revision: this._navigationRevision ?? 0,
+        }));
         this._watchBrowser(browser, page);
         if (this._stopping || this._browserWatch?.signal.aborted) return;
 
@@ -801,6 +858,7 @@ class Client extends EventEmitter {
                 return;
             }
             this._navigationSession = session;
+            this._bindingTrace?.observeNavigationSession(session);
             await session.send('Page.enable');
             const { frameTree } = await session.send('Page.getFrameTree');
             if (this._stopping || this.pupPage !== page) return;
@@ -912,6 +970,11 @@ class Client extends EventEmitter {
             if (sameDocument && !isLogout) return;
             const revision = (this._navigationRevision ?? 0) + 1;
             this._navigationRevision = revision;
+            this._bindingTrace?.record(
+                sameDocument
+                    ? 'same-document-navigation'
+                    : 'document-navigation',
+            );
             const current = () =>
                 !this._stopping &&
                 page === this.pupPage &&
@@ -993,15 +1056,21 @@ class Client extends EventEmitter {
         showNotification = true,
         intervalMs = 180000,
     ) {
+        const page = this.pupPage;
+        const signal = this._injectAbort?.signal;
+        const exposeFunctionIfAbsent = this._documentBindings(
+            this._injectGeneration,
+        );
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            page,
             'onCodeReceivedEvent',
             async (code) => {
                 this.emit(Events.CODE_RECEIVED, code);
                 return code;
             },
         );
-        return await this.pupPage.evaluate(
+        if (signal?.aborted) return;
+        return await page.evaluate(
             async (phoneNumber, showNotification, intervalMs) => {
                 const getCode = async () => {
                     window
@@ -1061,6 +1130,9 @@ class Client extends EventEmitter {
             generation: this._injectGeneration,
         },
     ) {
+        const { page, generation } = currentDocument;
+        const signal = this._injectAbort?.signal;
+        const exposeFunctionIfAbsent = this._documentBindings(generation);
         await exposeFunctionIfAbsent(
             currentDocument.page,
             'onAddMessageEvent',
@@ -1502,12 +1574,11 @@ class Client extends EventEmitter {
             },
         );
 
-        await currentDocument.page.evaluate((documentGeneration) => {
-            if (
-                window._wwjsInjectionGeneration !== documentGeneration ||
-                window._wwjsEventsAttached
-            )
-                return;
+        if (signal?.aborted) return;
+        const attached = await page.evaluate((documentGeneration) => {
+            if (window._wwjsInjectionGeneration !== documentGeneration)
+                return false;
+            if (window._wwjsEventsAttached) return true;
             const { Msg, Chat } = window.require('WAWebCollections');
             const AppState = window.require('WAWebSocketModel').Socket;
 
@@ -1724,7 +1795,10 @@ class Client extends EventEmitter {
                 },
             );
             window._wwjsEventsAttached = true;
-        }, currentDocument.generation);
+            return true;
+        }, generation);
+        if (!attached && !signal?.aborted)
+            throw new Error('Listener document changed before activation');
     }
 
     async initWebVersionCache() {
@@ -1772,7 +1846,22 @@ class Client extends EventEmitter {
         return this._destruction;
     }
 
+    getBindingDiagnostics() {
+        return this._bindingTrace?.snapshot();
+    }
+
     async _closeBrowser() {
+        const trace = this._bindingTrace;
+        trace?.record('shutdown-started');
+        try {
+            await this._releaseBrowser();
+        } finally {
+            trace?.record('shutdown-completed');
+            trace?.dispose();
+        }
+    }
+
+    async _releaseBrowser() {
         const pageClosed = this._browserWatch?.signal.reason === 'PAGE_CLOSED';
         this._browserWatch?.dispose();
         this._browserWatch = null;

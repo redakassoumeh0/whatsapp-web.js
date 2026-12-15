@@ -39,7 +39,9 @@ test('native login signals pairing and remains pending beyond the socket probe d
             };
         },
         async exposeFunction() {},
-        async evaluate() {},
+        async evaluate(_fn, ...args) {
+            if (args.length === 4) return 'installed'; // This stub has no browser realm for the binding probe.
+        },
     };
     let finished = false;
     const pending = client.inject().then(() => {
@@ -340,6 +342,7 @@ test('a Puppeteer timeout identifies the exact readiness probe', async () => {
         const client = new Client();
         client.pupPage = {
             url: () => 'https://web.whatsapp.com/',
+            async evaluate() {},
             async waitForFunction(predicate) {
                 if (
                     phase === 'debug-version' ||
