@@ -714,6 +714,8 @@ declare namespace WAWebJS {
         pairingTimeoutMs?: number;
         /** Maximum time for initial page navigation. Defaults to 30000. */
         navigationTimeoutMs?: number;
+        /** Choose the client page after launching a browser. Attached browsers always get a new page. */
+        selectPage?: (browser: puppeteer.Browser) => Promise<puppeteer.Page>;
         /** function to be evaluated On New Document
          * @default undefined */
         evalOnNewDoc?: Function;

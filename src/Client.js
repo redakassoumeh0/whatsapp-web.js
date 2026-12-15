@@ -36,6 +36,17 @@ const {
 const NoAuth = require('./authStrategies/NoAuth');
 const { exposeFunctionIfAbsent } = require('./util/Puppeteer');
 
+async function lifecycleWait(phase, action) {
+    try {
+        return await action();
+    } catch (error) {
+        if (!(error instanceof puppeteer.TimeoutError)) throw error;
+        const failure = new Error(phase, { cause: error });
+        failure.name = 'LifecycleTimeoutError';
+        throw failure;
+    }
+}
+
 /**
  * Starting point for interacting with the WhatsApp Web API
  * @extends {EventEmitter}
@@ -116,6 +127,17 @@ class Client extends EventEmitter {
         if (this._injectAbort) this._injectAbort.abort();
         const abort = new AbortController();
         this._injectAbort = abort;
+        const page = this.pupPage;
+        const generation = (this._injectGeneration ?? 0) + 1;
+        this._injectGeneration = generation;
+        const state = {
+            generation,
+            signal: abort.signal,
+            ready: false,
+            revision: 0,
+            task: Promise.resolve(),
+        };
+        this._syncState = state;
 
         try {
             const authTimeout = this.options.authTimeoutMs || 30000;
@@ -130,9 +152,11 @@ class Client extends EventEmitter {
                 polling: 200,
                 signal: abort.signal,
             };
-            const debug = await this.pupPage.waitForFunction(
-                'window.Debug?.VERSION != undefined',
-                waitOptions,
+            const debug = await lifecycleWait('debug-version', () =>
+                page.waitForFunction(
+                    'window.Debug?.VERSION != undefined',
+                    waitOptions,
+                ),
             );
             await debug.dispose();
             if (abort.signal.aborted) return;
@@ -141,8 +165,8 @@ class Client extends EventEmitter {
                 this.options.browserName,
             );
             const pairWithPhoneNumber = this.options.pairWithPhoneNumber;
-            const needAuthHandle = await this.pupPage.waitForFunction(
-                () => {
+            const needAuthHandle = await lifecycleWait('socket-state', () =>
+                page.waitForFunction(() => {
                     const load = (name) => {
                         try {
                             return window.require?.(name);
@@ -151,8 +175,10 @@ class Client extends EventEmitter {
                             return undefined;
                         }
                     };
-                    const state = load('WAWebBackendEventBus')?.BackendEventBus
-                        ?.socketState ?? load('WAWebSocketModel')?.Socket?.state;
+                    const state =
+                        load('WAWebBackendEventBus')?.BackendEventBus
+                            ?.socketState ??
+                        load('WAWebSocketModel')?.Socket?.state;
                     if (
                         !state ||
                         state === 'OPENING' ||
@@ -165,17 +191,18 @@ class Client extends EventEmitter {
                         need: state === 'UNPAIRED' || state === 'UNPAIRED_IDLE',
                         state,
                     };
-                },
-                waitOptions,
+                }, waitOptions),
             );
-            const needAuthentication = await needAuthHandle.jsonValue();
-            await needAuthHandle.dispose();
+            const needAuthentication = await needAuthHandle
+                .jsonValue()
+                .finally(() => needAuthHandle.dispose());
             if (abort.signal.aborted) return;
 
             if (needAuthentication.need) {
                 this.emit('lifecycle', 'authentication-required');
                 const { failed, failureEventPayload, restart } =
                     await this.authStrategy.onAuthenticationNeeded();
+                if (abort.signal.aborted || this._stopping) return;
 
                 if (failed) {
                     /**
@@ -210,7 +237,14 @@ class Client extends EventEmitter {
                     await exposeFunctionIfAbsent(
                         this.pupPage,
                         'onQRChangedEvent',
-                        async (qr) => {
+                        async (documentGeneration, qr) => {
+                            if (
+                                this._syncState?.generation !==
+                                    documentGeneration ||
+                                this._syncState.signal.aborted ||
+                                this._stopping
+                            )
+                                return;
                             /**
                              * Emitted when a QR code is received
                              * @event Client#qr
@@ -230,73 +264,94 @@ class Client extends EventEmitter {
                         },
                     );
 
-                    await this.pupPage.evaluate(async (nativeLogin) => {
-                        // The native login page can own QR rendering before the
-                        // companion registration modules are available.
-                        if (nativeLogin) {
-                            for (const name of [
-                                'WAWebSignalStoreApi', 'WAWebUserPrefsInfoStore',
-                                'WABase64', 'WAWebUserPrefsMultiDevice',
-                                'WAWebCompanionRegClientUtils', 'WAWebConnModel',
-                                'WAWebBackendEventBus',
-                            ]) {
-                                try {
-                                    if (!window.require(name)) return;
-                                } catch {
-                                    return;
+                    await page.evaluate(
+                        async (nativeLogin, documentGeneration) => {
+                            // The native login page can own QR rendering before the
+                            // companion registration modules are available.
+                            if (nativeLogin) {
+                                for (const name of [
+                                    'WAWebSignalStoreApi',
+                                    'WAWebUserPrefsInfoStore',
+                                    'WABase64',
+                                    'WAWebUserPrefsMultiDevice',
+                                    'WAWebCompanionRegClientUtils',
+                                    'WAWebConnModel',
+                                    'WAWebBackendEventBus',
+                                ]) {
+                                    try {
+                                        if (!window.require(name)) return;
+                                    } catch {
+                                        return;
+                                    }
                                 }
                             }
-                        }
-                        const registrationInfo = await window
-                            .require('WAWebSignalStoreApi')
-                            .waSignalStore.getRegistrationInfo();
-                        const noiseKeyPair = await window
-                            .require('WAWebUserPrefsInfoStore')
-                            .waNoiseInfo.get();
-                        const staticKeyB64 = window
-                            .require('WABase64')
-                            .encodeB64(noiseKeyPair.staticKeyPair.pubKey);
-                        const identityKeyB64 = window
-                            .require('WABase64')
-                            .encodeB64(registrationInfo.identityKeyPair.pubKey);
-                        const advSecretKey = await window
-                            .require('WAWebUserPrefsMultiDevice')
-                            .getADVSecretKey();
-                        const platform = window.require(
-                            'WAWebCompanionRegClientUtils',
-                        ).DEVICE_PLATFORM;
-                        const getQR = (ref) =>
-                            ref +
-                            ',' +
-                            staticKeyB64 +
-                            ',' +
-                            identityKeyB64 +
-                            ',' +
-                            advSecretKey +
-                            ',' +
-                            platform;
+                            const registrationInfo = await window
+                                .require('WAWebSignalStoreApi')
+                                .waSignalStore.getRegistrationInfo();
+                            const noiseKeyPair = await window
+                                .require('WAWebUserPrefsInfoStore')
+                                .waNoiseInfo.get();
+                            const staticKeyB64 = window
+                                .require('WABase64')
+                                .encodeB64(noiseKeyPair.staticKeyPair.pubKey);
+                            const identityKeyB64 = window
+                                .require('WABase64')
+                                .encodeB64(
+                                    registrationInfo.identityKeyPair.pubKey,
+                                );
+                            const advSecretKey = await window
+                                .require('WAWebUserPrefsMultiDevice')
+                                .getADVSecretKey();
+                            const platform = window.require(
+                                'WAWebCompanionRegClientUtils',
+                            ).DEVICE_PLATFORM;
+                            const getQR = (ref) =>
+                                ref +
+                                ',' +
+                                staticKeyB64 +
+                                ',' +
+                                identityKeyB64 +
+                                ',' +
+                                advSecretKey +
+                                ',' +
+                                platform;
 
-                        const onRefChange = (_, ref) => {
-                            if (ref == null) return;
-                            window.onQRChangedEvent(getQR(ref));
-                        };
+                            const onRefChange = (_, ref) => {
+                                if (ref == null) return;
+                                window.onQRChangedEvent(
+                                    documentGeneration,
+                                    getQR(ref),
+                                );
+                            };
 
-                        window.onQRChangedEvent(
-                            getQR(window.require('WAWebConnModel').Conn.ref),
-                        ); // initial qr
-                        window
-                            .require('WAWebConnModel')
-                            .Conn.on('change:ref', onRefChange); // future QR changes
+                            window.onQRChangedEvent(
+                                documentGeneration,
+                                getQR(
+                                    window.require('WAWebConnModel').Conn.ref,
+                                ),
+                            ); // initial qr
+                            window
+                                .require('WAWebConnModel')
+                                .Conn.on('change:ref', onRefChange); // future QR changes
 
-                        // Remove QR listener once authentication succeeds
-                        window
-                            .require('WAWebBackendEventBus')
-                            .BackendEventBus.on('open_socket_stream', () => {
-                                window
-                                    .require('WAWebConnModel')
-                                    .Conn.off('change:ref', onRefChange);
-                            });
-                    }, loginRoute);
+                            // Remove QR listener once authentication succeeds
+                            window
+                                .require('WAWebBackendEventBus')
+                                .BackendEventBus.on(
+                                    'open_socket_stream',
+                                    () => {
+                                        window
+                                            .require('WAWebConnModel')
+                                            .Conn.off(
+                                                'change:ref',
+                                                onRefChange,
+                                            );
+                                    },
+                                );
+                        },
+                        loginRoute,
+                        generation,
+                    );
                 }
             }
 
@@ -304,111 +359,40 @@ class Client extends EventEmitter {
             await exposeFunctionIfAbsent(
                 this.pupPage,
                 'onAuthAppStateChangedEvent',
-                (state) => this._runLifecycleTask(async () => {
-                    if (
-                        state == 'UNPAIRED_IDLE' &&
-                        !pairWithPhoneNumber.phoneNumber
-                    ) {
-                        // refresh qr code
-                        await this.pupPage.evaluate(() => {
-                            window.require('WAWebCmd').Cmd.refreshQR();
-                        });
-                    }
-                }),
+                (documentGeneration, socketState) =>
+                    this._runLifecycleTask(async () => {
+                        if (documentGeneration !== this._injectGeneration)
+                            return;
+                        if (
+                            socketState == 'UNPAIRED_IDLE' &&
+                            !pairWithPhoneNumber.phoneNumber
+                        ) {
+                            // refresh qr code
+                            await this.pupPage.evaluate(() => {
+                                window.require('WAWebCmd').Cmd.refreshQR();
+                            });
+                        }
+                    }),
             );
 
             await exposeFunctionIfAbsent(
-                this.pupPage,
+                page,
                 'onAppStateHasSyncedEvent',
-                () => this._runLifecycleTask(async () => {
-                    const signal = this._injectAbort?.signal;
-                    if (!signal || signal.aborted || this._readyTask === signal) return;
-                    this._readyTask = signal;
-                    this.emit('lifecycle', 'provider-initialization');
-                    const authEventPayload =
-                        await this.authStrategy.getAuthEventPayload();
-                    if (signal?.aborted) return;
-                    /**
-                     * Emitted when authentication is successful
-                     * @event Client#authenticated
-                     */
-                    this.emit(Events.AUTHENTICATED, authEventPayload);
-
-                    const injected = await this.pupPage.evaluate(async () => {
-                        return window._wwjsEventsAttached === true;
-                    });
-
-                    if (!injected) {
-                        if (
-                            this.options.webVersionCache.type === 'local' &&
-                            this.currentIndexHtml
-                        ) {
-                            const { type: webCacheType, ...webCacheOptions } =
-                                this.options.webVersionCache;
-                            const webCache = WebCacheFactory.createWebCache(
-                                webCacheType,
-                                webCacheOptions,
-                            );
-
-                            await webCache.persist(
-                                this.currentIndexHtml,
-                                await this.getWWebVersion(),
-                            );
-                        }
-
-                        // Load util functions (serializers, helper functions)
-                        await this.pupPage.evaluate(LoadUtils);
-
-                        const utils = await this.pupPage.waitForFunction(
-                            'typeof window.WWebJS !== "undefined"',
-                            { timeout: 30000, polling: 200, signal },
-                        );
-                        await utils.dispose();
-                        if (signal?.aborted) return;
-
-                        /**
-                         * Current connection information
-                         * @type {ClientInfo}
-                         */
-                        this.info = new ClientInfo(
-                            this,
-                            await this.pupPage.evaluate(() => {
-                                return {
-                                    ...window
-                                        .require('WAWebConnModel')
-                                        .Conn.serialize(),
-                                    wid:
-                                        window
-                                            .require('WAWebUserPrefsMeUser')
-                                            .getMaybeMePnUser() ||
-                                        window
-                                            .require('WAWebUserPrefsMeUser')
-                                            .getMaybeMeLidUser(),
-                                };
-                            }),
-                        );
-
-                        this.interface = new InterfaceController(this);
-
-                        await this.attachEventListeners();
-                    }
-                    /**
-                     * Emitted when the client has initialized and is ready to receive messages.
-                     * @event Client#ready
-                     */
-                    if (signal?.aborted || this._stopping) return;
-                    this._hasEmittedReady = true;
-                    this.emit(Events.READY);
-                    await this.authStrategy.afterAuthReady();
-                }),
+                (documentGeneration, synced) =>
+                    this._onSyncState(documentGeneration, synced),
             );
-            let lastPercent = null;
+            state.lastPercent = null;
             await exposeFunctionIfAbsent(
                 this.pupPage,
                 'onOfflineProgressUpdateEvent',
-                async (percent) => {
-                    if (lastPercent !== percent) {
-                        lastPercent = percent;
+                async (documentGeneration, percent) => {
+                    const current = this._syncState;
+                    if (
+                        current?.generation === documentGeneration &&
+                        !current.signal.aborted &&
+                        current.lastPercent !== percent
+                    ) {
+                        current.lastPercent = percent;
                         this.emit(Events.LOADING_SCREEN, percent, 'WhatsApp'); // Message is hardcoded as "WhatsApp" for now
                     }
                 },
@@ -416,14 +400,22 @@ class Client extends EventEmitter {
             await exposeFunctionIfAbsent(
                 this.pupPage,
                 'onLogoutEvent',
-                async () => {
+                async (documentGeneration) => {
+                    const current = this._syncState;
+                    if (
+                        current?.generation !== documentGeneration ||
+                        current.signal.aborted
+                    )
+                        return;
                     this.lastLoggedOut = true;
                     await this.pupPage
                         .waitForNavigation({ waitUntil: 'load', timeout: 5000 })
                         .catch((_) => _);
                 },
             );
-            await this.pupPage.evaluate(() => {
+            if (abort.signal.aborted) return;
+            await page.evaluate((documentGeneration) => {
+                window._wwjsInjectionGeneration = documentGeneration;
                 const Cmd = window.require('WAWebCmd').Cmd;
 
                 let listeners = [
@@ -432,6 +424,7 @@ class Client extends EventEmitter {
                         'offline_progress_update_from_bridge',
                         () => {
                             window.onOfflineProgressUpdateEvent(
+                                documentGeneration,
                                 window
                                     .require('WAWebOfflineHandler')
                                     .OfflineMessageHandler.getOfflineDeliveryProgress(),
@@ -442,54 +435,77 @@ class Client extends EventEmitter {
                         Cmd,
                         'logout',
                         async () => {
-                            await window.onLogoutEvent();
+                            await window.onLogoutEvent(documentGeneration);
                         },
                     ],
                     [
                         Cmd,
                         'logout_from_bridge',
                         async () => {
-                            await window.onLogoutEvent();
+                            await window.onLogoutEvent(documentGeneration);
                         },
                     ],
                 ];
-                const loginRoute =
-                    /^\/login(?:\/|$)/.test(window.location.pathname);
-                let Socket = null;
-                if (loginRoute) {
-                    Socket = window.require(
-                        'WAWebBackendEventBus',
-                    ).BackendEventBus;
-                    listeners.push([
-                        Socket,
-                        'set_socket_state',
-                        (state) => {
-                            window.onAuthAppStateChangedEvent(state);
-                        },
-                    ]);
-                    listeners.push([
-                        Socket,
-                        'open_socket_stream',
-                        () => {
-                            window.onAppStateHasSyncedEvent();
-                        },
-                    ]);
-                } else {
-                    Socket = window.require('WAWebSocketModel').Socket;
-                    listeners.push([
-                        Socket,
-                        'change:state',
-                        (_AppState, state) => {
-                            window.onAuthAppStateChangedEvent(state);
-                        },
-                    ]);
-                    listeners.push([
-                        Socket,
-                        'change:hasSynced',
-                        () => {
-                            window.onAppStateHasSyncedEvent();
-                        },
-                    ]);
+                const load = (name) => {
+                    try {
+                        return window.require(name);
+                    } catch {
+                        return undefined;
+                    }
+                };
+                const backend = load('WAWebBackendEventBus')?.BackendEventBus;
+                const socket = load('WAWebSocketModel')?.Socket;
+                const synced = () =>
+                    backend?.isMainStreamReadyMd === true ||
+                    socket?.hasSynced === true;
+                if (backend) {
+                    listeners.push(
+                        [
+                            backend,
+                            'set_socket_state',
+                            (state) => {
+                                window.onAuthAppStateChangedEvent(
+                                    documentGeneration,
+                                    state,
+                                );
+                            },
+                        ],
+                        [
+                            backend,
+                            'open_socket_stream',
+                            () => {
+                                window.onAppStateHasSyncedEvent(
+                                    documentGeneration,
+                                    true,
+                                );
+                            },
+                        ],
+                    );
+                }
+                if (socket) {
+                    listeners.push(
+                        [
+                            socket,
+                            'change:state',
+                            (_AppState, state) => {
+                                if (!backend)
+                                    window.onAuthAppStateChangedEvent(
+                                        documentGeneration,
+                                        state,
+                                    );
+                            },
+                        ],
+                        [
+                            socket,
+                            'change:hasSynced',
+                            () => {
+                                window.onAppStateHasSyncedEvent(
+                                    documentGeneration,
+                                    synced(),
+                                );
+                            },
+                        ],
+                    );
                 }
 
                 // Clean up old listeners to prevent accumulation on re-inject
@@ -504,37 +520,137 @@ class Client extends EventEmitter {
                 }
                 window._wwjsListeners = listeners;
 
-                // Atomic hasSynced check in the same synchronous block as listener registration.
-                // If hasSynced is already true, Backbone won't fire change:hasSynced (no transition).
-                // If hasSynced is false, the listener above will catch the future transition.
-                const synced = loginRoute ? Socket.isMainStreamReadyMd : Socket.hasSynced;
-                if (synced === true) {
-                    window.onAppStateHasSyncedEvent();
-                }
-            });
+                // Register first, then check whether this document is already synced.
+                if (synced())
+                    window.onAppStateHasSyncedEvent(documentGeneration, true);
+            }, generation);
         } catch (err) {
             if (abort.signal.aborted) return; // superseded by newer inject
             throw err;
         }
     }
 
-    _runLifecycleTask(task, current = () => true) {
-        const signal = this._injectAbort?.signal;
-        if (this._stopping || signal?.aborted) return Promise.resolve();
-        return Promise.resolve().then(task).catch((reason) => {
-            if (this._stopping || signal?.aborted || !current()) return;
-            const error = reason instanceof Error
-                ? reason
-                : new Error(typeof reason === 'string' ? reason : 'Client lifecycle task failed');
-            if (this.listenerCount('lifecycle_error')) {
-                this.emit('lifecycle_error', error);
-            } else {
-                this.emit(Events.AUTHENTICATION_FAILURE, error.message);
-                return this.destroy().catch(() => {
-                    process.emitWarning('Client lifecycle cleanup failed', { code: 'WWEBJS_CLEANUP' });
-                });
-            }
+    _onSyncState(generation, synced) {
+        const state = this._syncState;
+        if (
+            this._stopping ||
+            state?.generation !== generation ||
+            state.signal.aborted ||
+            state.ready === synced
+        )
+            return;
+        state.ready = synced;
+        const revision = ++state.revision;
+        const current = () =>
+            !this._stopping &&
+            !state.signal.aborted &&
+            state === this._syncState &&
+            state.revision === revision;
+        if (!synced) {
+            this._hasEmittedReady = false;
+            this.emit('lifecycle', 'web-client-loading');
+            return;
+        }
+        state.task = state.task.then(() => {
+            if (!current()) return;
+            return this._runLifecycleTask(
+                () =>
+                    this._completeReadiness(
+                        current,
+                        state.signal,
+                        state.generation,
+                    ),
+                current,
+            );
         });
+        return state.task;
+    }
+
+    async _completeReadiness(current, signal, generation) {
+        const page = this.pupPage;
+        this.emit('lifecycle', 'provider-initialization');
+        const authEventPayload = await this.authStrategy.getAuthEventPayload();
+        if (!current()) return;
+        this.emit(Events.AUTHENTICATED, authEventPayload);
+        if (!current()) return;
+
+        const attached = await page.evaluate(
+            () => window._wwjsEventsAttached === true,
+        );
+        if (!current()) return;
+        if (!attached) {
+            if (
+                this.options.webVersionCache.type === 'local' &&
+                this.currentIndexHtml
+            ) {
+                const { type, ...options } = this.options.webVersionCache;
+                const cache = WebCacheFactory.createWebCache(type, options);
+                const version = await this.getWWebVersion();
+                if (!current()) return;
+                await cache.persist(this.currentIndexHtml, version);
+                if (!current()) return;
+            }
+            await page.evaluate(LoadUtils);
+            if (!current()) return;
+            const utils = await lifecycleWait('web-utils', () =>
+                page.waitForFunction('typeof window.WWebJS !== "undefined"', {
+                    timeout: 30000,
+                    polling: 200,
+                    signal,
+                }),
+            );
+            await utils.dispose();
+            if (!current()) return;
+
+            const info = await page.evaluate(() => ({
+                ...window.require('WAWebConnModel').Conn.serialize(),
+                wid:
+                    window.require('WAWebUserPrefsMeUser').getMaybeMePnUser() ||
+                    window.require('WAWebUserPrefsMeUser').getMaybeMeLidUser(),
+            }));
+            if (!current()) return;
+            this.info = new ClientInfo(this, info);
+            this.interface = new InterfaceController(this);
+            await this.attachEventListeners({ page, generation });
+        }
+        if (!current()) return;
+        this._hasEmittedReady = true;
+        this.emit(Events.READY);
+        if (current()) await this.authStrategy.afterAuthReady();
+    }
+
+    _runLifecycleTask(
+        task,
+        current = () => true,
+        signal = this._injectAbort?.signal,
+    ) {
+        if (this._stopping || signal?.aborted) return Promise.resolve();
+        return Promise.resolve()
+            .then(() => {
+                if (!this._stopping && !signal?.aborted && current())
+                    return task();
+            })
+            .catch((reason) => {
+                if (this._stopping || signal?.aborted || !current()) return;
+                const error =
+                    reason instanceof Error
+                        ? reason
+                        : new Error(
+                              typeof reason === 'string'
+                                  ? reason
+                                  : 'Client lifecycle task failed',
+                          );
+                if (this.listenerCount('lifecycle_error')) {
+                    this.emit('lifecycle_error', error);
+                } else {
+                    this.emit(Events.AUTHENTICATION_FAILURE, error.message);
+                    return this.destroy().catch(() => {
+                        process.emitWarning('Client lifecycle cleanup failed', {
+                            code: 'WWEBJS_CLEANUP',
+                        });
+                    });
+                }
+            });
     }
 
     /**
@@ -553,7 +669,7 @@ class Client extends EventEmitter {
                     this._authRestarted = false;
                     this._navigationTask = null;
                     this._injectAbort = null;
-                    this._readyTask = null;
+                    this._syncState = null;
                 }
                 return this.initialize();
             });
@@ -562,7 +678,10 @@ class Client extends EventEmitter {
             try {
                 await this.destroy();
             } catch (cleanupError) {
-                throw new AggregateError([error, cleanupError], 'Client initialization and cleanup failed');
+                throw new AggregateError(
+                    [error, cleanupError],
+                    'Client initialization and cleanup failed',
+                );
             }
             throw error;
         });
@@ -608,8 +727,6 @@ class Client extends EventEmitter {
             ) {
                 browserArgs.push(`--user-agent=${this.options.userAgent}`);
             }
-            // navigator.webdriver fix
-            browserArgs.push('--disable-blink-features=AutomationControlled');
 
             browser = await puppeteer.launch({
                 ...puppeteerOpts,
@@ -618,11 +735,7 @@ class Client extends EventEmitter {
             if (this._stopping) return browser.close();
             this.pupBrowser = browser;
             this._ownsBrowser = true;
-            const pages = await browser.pages();
-            const providerOrigin = new URL(WhatsWebURL).origin;
-            page = pages.find((tab) => tab.url().startsWith(providerOrigin + '/'))
-                ?? pages.find((tab) => tab.url() === 'about:blank')
-                ?? await browser.newPage();
+            page = await this._selectOwnedPage(browser);
         }
 
         if (this._stopping) return;
@@ -655,59 +768,130 @@ class Client extends EventEmitter {
         }
 
         this.emit('lifecycle', 'page-navigation');
-        await page.goto(WhatsWebURL, {
-            waitUntil: 'domcontentloaded',
-            timeout: this.options.navigationTimeoutMs ?? 30000,
-            referer: 'https://whatsapp.com/',
-        });
+        await lifecycleWait('page-navigation', () =>
+            page.goto(WhatsWebURL, {
+                waitUntil: 'domcontentloaded',
+                timeout: this.options.navigationTimeoutMs ?? 30000,
+                referer: 'https://whatsapp.com/',
+            }),
+        );
 
-        // Register framenavigated BEFORE inject so that if navigation
-        // interrupts inject, the handler triggers a fresh inject.
         if (this._stopping) return;
-        this._registerFramenavigatedHandler();
+        if (
+            this.options.puppeteer.protocol === 'webDriverBiDi' ||
+            !page.createCDPSession
+        ) {
+            this._registerFramenavigatedHandler();
+        } else {
+            const session = await page.createCDPSession();
+            if (this._stopping || this.pupPage !== page) {
+                await session.detach().catch(() => {});
+                return;
+            }
+            this._navigationSession = session;
+            await session.send('Page.enable');
+            const { frameTree } = await session.send('Page.getFrameTree');
+            if (this._stopping || this.pupPage !== page) return;
+            this._registerFramenavigatedHandler(session, frameTree.frame.id);
+        }
         this.emit('lifecycle', 'web-client-loading');
-
-        await this.inject();
+        this._navigationTask = this.inject();
+        await this._navigationTask;
     }
 
-    _registerFramenavigatedHandler() {
-        if (this._framenavigatedRegistered) return;
-        this._framenavigatedRegistered = true;
+    async _selectOwnedPage(browser) {
+        if (this.options.selectPage) return this.options.selectPage(browser);
+        const pages = await browser.pages();
+        const origin = new URL(WhatsWebURL).origin;
+        return (
+            pages.find(
+                (page) =>
+                    page.url().startsWith(origin + '/') &&
+                    !/^\/inactive(?:\/|$)/.test(new URL(page.url()).pathname),
+            ) ??
+            pages.find((page) => page.url() === 'about:blank') ??
+            browser.newPage()
+        );
+    }
 
+    _registerFramenavigatedHandler(session, mainFrameId) {
+        if (this._navigationHandler) return;
         const page = this.pupPage;
-        this._navigationHandler = (frame) => {
-            if (frame.parentFrame() !== null || this._stopping) return;
-            this._injectAbort?.abort();
-            // Serialize navigation work, coalescing events while the document settles.
-            const navigation = frame.url();
+        const refresh = (url, sameDocument) => {
+            if (this._stopping || page !== this.pupPage) return;
+            const isLogout =
+                new URL(url).searchParams.get('post_logout') === '1' ||
+                this.lastLoggedOut;
+            if (sameDocument && !isLogout) return;
             const revision = (this._navigationRevision ?? 0) + 1;
             this._navigationRevision = revision;
+            const current = () =>
+                !this._stopping &&
+                page === this.pupPage &&
+                revision === this._navigationRevision;
+            if (session || isLogout || !this._hasEmittedReady) {
+                this._injectAbort?.abort();
+                this._hasEmittedReady = false;
+                this.emit('lifecycle', 'web-client-loading');
+            }
             this._navigationTask = (this._navigationTask ?? Promise.resolve())
+                .catch(() => {}) // Initial failure is reported by initialize unless superseded.
                 .then(() => {
-                    if (this._stopping || revision !== this._navigationRevision) return;
-                    // The old injection was cancelled by this navigation.
-                    this._injectAbort = null;
-                    return this._runLifecycleTask(async () => {
-                        const isLogout = new URL(navigation).searchParams.get('post_logout') === '1'
-                            || this.lastLoggedOut;
-                        if (isLogout) {
-                            this.emit(Events.DISCONNECTED, 'LOGOUT');
-                            if (this._stopping) return;
-                            await this.authStrategy.logout();
-                            await this.authStrategy.beforeBrowserInitialized();
-                            await this.authStrategy.afterBrowserInitialized();
-                            this.lastLoggedOut = false;
-                        }
-                        if (revision !== this._navigationRevision || this._stopping) return;
-                        if (!isLogout && this._hasEmittedReady
-                            && await page.evaluate(() => window._wwjsEventsAttached === true)) return;
-                        if (revision !== this._navigationRevision || this._stopping) return;
-                        this._hasEmittedReady = false;
-                        await this.inject();
-                    }, () => revision === this._navigationRevision);
+                    if (!current()) return;
+                    return this._runLifecycleTask(
+                        async () => {
+                            if (isLogout) {
+                                this.emit(Events.DISCONNECTED, 'LOGOUT');
+                                if (!current()) return;
+                                await this.authStrategy.logout();
+                                if (!current()) return;
+                                await this.authStrategy.beforeBrowserInitialized();
+                                if (!current()) return;
+                                await this.authStrategy.afterBrowserInitialized();
+                                this.lastLoggedOut = false;
+                            }
+                            // The BiDi fallback cannot distinguish same-document events.
+                            if (
+                                !session &&
+                                !isLogout &&
+                                this._hasEmittedReady &&
+                                (await page.evaluate(
+                                    () => window._wwjsEventsAttached === true,
+                                ))
+                            )
+                                return;
+                            if (!current()) return;
+                            this._hasEmittedReady = false;
+                            await this.inject();
+                        },
+                        current,
+                        null,
+                    );
                 });
         };
-        page.on('framenavigated', this._navigationHandler);
+        if (session) {
+            const onDocument = ({ frame }) => {
+                if (!frame.parentId) {
+                    mainFrameId = frame.id;
+                    refresh(frame.url, false);
+                }
+            };
+            const onRoute = ({ frameId, url }) => {
+                if (frameId === mainFrameId) refresh(url, true);
+            };
+            session.on('Page.frameNavigated', onDocument);
+            session.on('Page.navigatedWithinDocument', onRoute);
+            this._navigationHandler = () => {
+                session.off('Page.frameNavigated', onDocument);
+                session.off('Page.navigatedWithinDocument', onRoute);
+            };
+        } else {
+            const handler = (frame) => {
+                if (frame.parentFrame() === null) refresh(frame.url(), false);
+            };
+            page.on('framenavigated', handler);
+            this._navigationHandler = () => page.off('framenavigated', handler);
+        }
     }
 
     /**
@@ -784,9 +968,14 @@ class Client extends EventEmitter {
      * Private function
      * @property {boolean} reinject is this a reinject?
      */
-    async attachEventListeners() {
+    async attachEventListeners(
+        currentDocument = {
+            page: this.pupPage,
+            generation: this._injectGeneration,
+        },
+    ) {
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onAddMessageEvent',
             (msg) => {
                 if (msg.type === 'gp2') {
@@ -870,7 +1059,7 @@ class Client extends EventEmitter {
         let last_message;
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onChangeMessageTypeEvent',
             (msg) => {
                 if (msg.type === 'revoked') {
@@ -900,7 +1089,7 @@ class Client extends EventEmitter {
         );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onChangeMessageEvent',
             (msg) => {
                 if (msg.type !== 'revoked') {
@@ -952,7 +1141,7 @@ class Client extends EventEmitter {
         );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onRemoveMessageEvent',
             (msg) => {
                 if (!msg.isNewMsg) return;
@@ -969,7 +1158,7 @@ class Client extends EventEmitter {
         );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onMessageAckEvent',
             (msg, ack) => {
                 const message = new Message(this, msg);
@@ -985,7 +1174,7 @@ class Client extends EventEmitter {
         );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onChatUnreadCountEvent',
             async (data) => {
                 const chat = await this.getChatById(data.id);
@@ -998,7 +1187,7 @@ class Client extends EventEmitter {
         );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onMessageMediaUploadedEvent',
             (msg) => {
                 const message = new Message(this, msg);
@@ -1013,7 +1202,7 @@ class Client extends EventEmitter {
         );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onAppStateChangedEvent',
             async (state) => {
                 /**
@@ -1058,7 +1247,7 @@ class Client extends EventEmitter {
         );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onBatteryStateChangedEvent',
             (state) => {
                 const { battery, plugged } = state;
@@ -1077,26 +1266,30 @@ class Client extends EventEmitter {
             },
         );
 
-        await exposeFunctionIfAbsent(this.pupPage, 'onIncomingCall', (call) => {
-            /**
-             * Emitted when a call is received
-             * @event Client#incoming_call
-             * @param {object} call
-             * @param {number} call.id - Call id
-             * @param {string} call.peerJid - Who called
-             * @param {boolean} call.isVideo - if is video
-             * @param {boolean} call.isGroup - if is group
-             * @param {boolean} call.canHandleLocally - if we can handle in waweb
-             * @param {boolean} call.outgoing - if is outgoing
-             * @param {boolean} call.webClientShouldHandle - If Waweb should handle
-             * @param {object} call.participants - Participants
-             */
-            const cll = new Call(this, call);
-            this.emit(Events.INCOMING_CALL, cll);
-        });
+        await exposeFunctionIfAbsent(
+            currentDocument.page,
+            'onIncomingCall',
+            (call) => {
+                /**
+                 * Emitted when a call is received
+                 * @event Client#incoming_call
+                 * @param {object} call
+                 * @param {number} call.id - Call id
+                 * @param {string} call.peerJid - Who called
+                 * @param {boolean} call.isVideo - if is video
+                 * @param {boolean} call.isGroup - if is group
+                 * @param {boolean} call.canHandleLocally - if we can handle in waweb
+                 * @param {boolean} call.outgoing - if is outgoing
+                 * @param {boolean} call.webClientShouldHandle - If Waweb should handle
+                 * @param {object} call.participants - Participants
+                 */
+                const cll = new Call(this, call);
+                this.emit(Events.INCOMING_CALL, cll);
+            },
+        );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onReaction',
             (reactions) => {
                 for (const reaction of reactions) {
@@ -1124,7 +1317,7 @@ class Client extends EventEmitter {
         );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onRemoveChatEvent',
             async (chat) => {
                 const _chat = await this.getChatById(chat.id);
@@ -1139,7 +1332,7 @@ class Client extends EventEmitter {
         );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onArchiveChatEvent',
             async (chat, currState, prevState) => {
                 const _chat = await this.getChatById(chat.id);
@@ -1156,7 +1349,7 @@ class Client extends EventEmitter {
         );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onEditMessageEvent',
             (msg, newBody, prevBody) => {
                 if (msg.type === 'revoked') {
@@ -1179,7 +1372,7 @@ class Client extends EventEmitter {
         );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onAddMessageCiphertextEvent',
             (msg) => {
                 /**
@@ -1192,7 +1385,7 @@ class Client extends EventEmitter {
         );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onCiphertextFailedEvent',
             (msg) => {
                 /**
@@ -1208,7 +1401,7 @@ class Client extends EventEmitter {
         );
 
         await exposeFunctionIfAbsent(
-            this.pupPage,
+            currentDocument.page,
             'onPollVoteEvent',
             (votes) => {
                 for (const vote of votes) {
@@ -1222,8 +1415,12 @@ class Client extends EventEmitter {
             },
         );
 
-        await this.pupPage.evaluate(() => {
-            if (window._wwjsEventsAttached) return;
+        await currentDocument.page.evaluate((documentGeneration) => {
+            if (
+                window._wwjsInjectionGeneration !== documentGeneration ||
+                window._wwjsEventsAttached
+            )
+                return;
             const { Msg, Chat } = window.require('WAWebCollections');
             const AppState = window.require('WAWebSocketModel').Socket;
 
@@ -1440,7 +1637,7 @@ class Client extends EventEmitter {
                 },
             );
             window._wwjsEventsAttached = true;
-        });
+        }, currentDocument.generation);
     }
 
     async initWebVersionCache() {
@@ -1482,7 +1679,9 @@ class Client extends EventEmitter {
      */
     destroy() {
         this._stopping = true;
-        this._destruction ??= this._closeBrowser().finally(() => this.authStrategy.destroy());
+        this._destruction ??= this._closeBrowser().finally(() =>
+            this.authStrategy.destroy(),
+        );
         return this._destruction;
     }
 
@@ -1493,15 +1692,21 @@ class Client extends EventEmitter {
         const page = this.pupPage;
         const pendingPage = this._pendingPage;
         this._pendingPage = null;
-        if (this._navigationHandler) page?.off('framenavigated', this._navigationHandler);
-        this._framenavigatedRegistered = false;
+        this._navigationHandler?.();
+        this._navigationHandler = null;
+        const ownsBrowser = this._ownsBrowser;
+        const navigationSession = this._navigationSession;
+        this._navigationSession = null;
         this.pupBrowser = null;
         this.pupPage = null;
+        if (navigationSession && !ownsBrowser) {
+            await navigationSession.detach().catch(() => {});
+        }
         if (!browser?.isConnected()) return;
-        if (this._ownsBrowser) await browser.close();
+        if (ownsBrowser) await browser.close();
         else {
             try {
-                const ownedPage = page ?? await pendingPage;
+                const ownedPage = page ?? (await pendingPage);
                 if (ownedPage && !ownedPage.isClosed()) await ownedPage.close();
             } finally {
                 browser.disconnect();
