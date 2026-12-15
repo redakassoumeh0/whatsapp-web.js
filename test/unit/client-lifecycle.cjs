@@ -372,3 +372,155 @@ test('owned selection prefers an explicit selector and skips an inactive default
         selected,
     );
 });
+
+function stalledClient(t) {
+    const client = new Client({
+        userAgent: false,
+        webVersionCache: { type: 'none' },
+    });
+    const target = {};
+    const page = Object.assign(new EventEmitter(), {
+        target: () => target,
+        url: () => 'https://web.whatsapp.com/',
+        goto: async () => {},
+        isClosed: () => false,
+    });
+    let rejectProbe;
+    const probing = new Promise((resolve) => {
+        page.waitForFunction = (_condition, { signal }) =>
+            new Promise((_, reject) => {
+                rejectProbe = reject;
+                signal.addEventListener('abort', () => reject(signal.reason), {
+                    once: true,
+                });
+                resolve();
+            });
+    });
+    let connected = true;
+    const browser = Object.assign(new EventEmitter(), {
+        isConnected: () => connected,
+        pages: async () => [page],
+        close: async () => {
+            if (!connected) return;
+            connected = false;
+            browser.emit('disconnected');
+        },
+    });
+    t.mock.method(puppeteer, 'launch', async () => browser);
+    const events = [];
+    const errors = [];
+    client.on('disconnected', (reason) => events.push(reason));
+    client.on('lifecycle_error', (error) => errors.push(error));
+    return {
+        client,
+        page,
+        target,
+        browser,
+        probing,
+        events,
+        errors,
+        failProbe: (error) => rejectProbe(error),
+    };
+}
+
+test('probe rejection before owned target destruction preserves one PAGE_CLOSED event', async (t) => {
+    const {
+        client,
+        page,
+        target,
+        browser,
+        probing,
+        events,
+        errors,
+        failProbe,
+    } = stalledClient(t);
+    const failure = Error('Waiting failed', {
+        cause: Error('Protocol error: Target closed'),
+    });
+    const initialized = assert.rejects(
+        client.initialize(),
+        (error) => error === failure,
+    );
+    await probing;
+    failProbe(failure);
+    await nextTurn();
+    assert.equal(client.pupPage, page);
+    assert.equal(client._stopping, undefined);
+    browser.emit('targetdestroyed', {});
+    assert.deepEqual(events, []);
+    browser.emit('targetdestroyed', target);
+    page.emit('close');
+    await initialized;
+    await client.destroy();
+    assert.deepEqual(events, ['PAGE_CLOSED']);
+    assert.deepEqual(errors, []);
+    assert.equal(browser.listenerCount('targetdestroyed'), 0);
+    assert.equal(browser.listenerCount('disconnected'), 0);
+    assert.equal(page.listenerCount('close'), 0);
+});
+
+test('browser disconnect and intentional shutdown settle stalled initialization independently', async (t) => {
+    const { client, page, target, browser, probing, events, errors } =
+        stalledClient(t);
+    const initialized = client.initialize();
+    await probing;
+    await browser.close();
+    page.emit('close');
+    browser.emit('targetdestroyed', target);
+    await initialized;
+    await client.destroy();
+    assert.deepEqual(events, ['BROWSER_DISCONNECTED']);
+    assert.deepEqual(errors, []);
+});
+
+test('intentional shutdown removes browser listeners and stale callbacks cannot notify a replacement', async (t) => {
+    const { client, page, target, browser, probing, events, errors } =
+        stalledClient(t);
+    const initialized = client.initialize();
+    await probing;
+    const [oldDisconnect] = browser.listeners('disconnected');
+    const [oldTargetDestroyed] = browser.listeners('targetdestroyed');
+    const [oldClose] = page.listeners('close');
+    await client.destroy();
+    await initialized;
+    assert.deepEqual(events, []);
+    assert.deepEqual(errors, []);
+    assert.equal(browser.listenerCount('targetdestroyed'), 0);
+    assert.equal(page.listenerCount('close'), 0);
+
+    const replacementPage = Object.assign(new EventEmitter(), {
+        isClosed: () => false,
+        target: () => ({}),
+    });
+    const replacement = Object.assign(new EventEmitter(), {
+        isConnected: () => true,
+    });
+    client._stopping = false;
+    client.pupPage = replacementPage;
+    client.pupBrowser = replacement;
+    client._watchBrowser(replacement, replacementPage);
+    oldDisconnect();
+    oldTargetDestroyed(target);
+    oldClose();
+    assert.deepEqual(events, []);
+    client._browserWatch.dispose();
+});
+
+test('session detachment without owned target loss remains a probe error', async (t) => {
+    const { client, probing, events, failProbe } = stalledClient(t);
+    const failure = Error('Protocol error: Session closed');
+    const initialized = assert.rejects(
+        client.initialize(),
+        (error) => error === failure,
+    );
+    await probing;
+    const watchdog = setTimeout(() => {}, 1500);
+    try {
+        failProbe(failure);
+        await initialized;
+        assert.deepEqual(events, []);
+    } finally {
+        clearTimeout(watchdog);
+        await client.destroy();
+    }
+});

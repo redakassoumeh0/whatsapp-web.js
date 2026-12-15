@@ -1,6 +1,7 @@
 'use strict';
 
 const EventEmitter = require('events');
+const { once } = EventEmitter;
 const puppeteer = require('puppeteer');
 
 const Util = require('./util/Util');
@@ -45,6 +46,22 @@ async function lifecycleWait(phase, action) {
         failure.name = 'LifecycleTimeoutError';
         throw failure;
     }
+}
+
+function isClosureError(error) {
+    for (
+        let depth = 0;
+        error instanceof Error && depth < 4;
+        depth++, error = error.cause
+    ) {
+        if (
+            /target closed|session closed|connection closed|frame (?:was )?detached|detached frame/i.test(
+                error.message,
+            )
+        )
+            return true;
+    }
+    return false;
 }
 
 /**
@@ -625,12 +642,15 @@ class Client extends EventEmitter {
         signal = this._injectAbort?.signal,
     ) {
         if (this._stopping || signal?.aborted) return Promise.resolve();
+        const watch = this._browserWatch;
         return Promise.resolve()
             .then(() => {
                 if (!this._stopping && !signal?.aborted && current())
                     return task();
             })
-            .catch((reason) => {
+            .catch(async (reason) => {
+                if (this._stopping || signal?.aborted || !current()) return;
+                if (await this._waitForBrowserLoss(watch, reason)) return;
                 if (this._stopping || signal?.aborted || !current()) return;
                 const error =
                     reason instanceof Error
@@ -675,6 +695,7 @@ class Client extends EventEmitter {
             });
         }
         this._initialization ??= this._initialize().catch(async (error) => {
+            await this._waitForBrowserLoss(this._browserWatch, error);
             try {
                 await this.destroy();
             } catch (cleanupError) {
@@ -740,17 +761,8 @@ class Client extends EventEmitter {
 
         if (this._stopping) return;
         this.pupPage = page;
-        browser.once('disconnected', () => {
-            if (!this._stopping && this.pupBrowser === browser) {
-                this.emit(Events.DISCONNECTED, 'BROWSER_DISCONNECTED');
-            }
-        });
-
-        page.once('close', () => {
-            if (!this._stopping && this.pupPage === page) {
-                this.emit(Events.DISCONNECTED, 'PAGE_CLOSED');
-            }
-        });
+        this._watchBrowser(browser, page);
+        if (this._stopping || this._browserWatch?.signal.aborted) return;
 
         if (this.options.proxyAuthentication !== undefined) {
             await page.authenticate(this.options.proxyAuthentication);
@@ -795,8 +807,78 @@ class Client extends EventEmitter {
             this._registerFramenavigatedHandler(session, frameTree.frame.id);
         }
         this.emit('lifecycle', 'web-client-loading');
+        if (this._stopping || this._browserWatch?.signal.aborted) return;
         this._navigationTask = this.inject();
         await this._navigationTask;
+    }
+
+    _watchBrowser(browser, page) {
+        const lifetime = new AbortController();
+        const watch = {
+            signal: lifetime.signal,
+            check: () => {
+                if (!browser.isConnected()) onDisconnect();
+                else if (page.isClosed()) onPageClose();
+            },
+            dispose: () => {
+                browser.off('disconnected', onDisconnect);
+                browser.off('targetdestroyed', onTargetDestroyed);
+                page.off('close', onPageClose);
+                lifetime.abort();
+            },
+        };
+        const current = () =>
+            !this._stopping &&
+            this._browserWatch === watch &&
+            this.pupBrowser === browser &&
+            this.pupPage === page;
+        const notify = (reason) => {
+            if (!current() || lifetime.signal.aborted) return;
+            lifetime.abort(reason);
+            this._injectAbort?.abort();
+            this._hasEmittedReady = false;
+            this._navigationRevision = (this._navigationRevision ?? 0) + 1;
+            // Finish Puppeteer's own close dispatch before closing the rest of the browser.
+            void Promise.resolve()
+                .then(() => {
+                    if (current()) return this.destroy();
+                })
+                .catch(() => {
+                    process.emitWarning('Client lifecycle cleanup failed', {
+                        code: 'WWEBJS_CLEANUP',
+                    });
+                });
+            this.emit(Events.DISCONNECTED, reason);
+        };
+        const onDisconnect = () => notify('BROWSER_DISCONNECTED');
+        const onPageClose = () =>
+            browser.isConnected() ? notify('PAGE_CLOSED') : onDisconnect();
+        const onTargetDestroyed = (target) => {
+            if (target === page.target()) onPageClose();
+        };
+
+        this._browserWatch?.dispose();
+        this._browserWatch = watch;
+        browser.on('disconnected', onDisconnect);
+        browser.on('targetdestroyed', onTargetDestroyed);
+        page.on('close', onPageClose);
+        watch.check();
+    }
+
+    async _waitForBrowserLoss(watch, error) {
+        if (!watch || !isClosureError(error)) return false;
+        // CDP can reject a pending probe when its session detaches. Puppeteer
+        // dispatches the page/tab close separately, sometimes after that rejection.
+        watch.check();
+        if (!watch.signal.aborted) {
+            await once(watch.signal, 'abort', {
+                signal: AbortSignal.timeout(1000),
+            }).catch(() => {});
+        }
+        return (
+            watch.signal.reason === 'PAGE_CLOSED' ||
+            watch.signal.reason === 'BROWSER_DISCONNECTED'
+        );
     }
 
     async _selectOwnedPage(browser) {
@@ -818,7 +900,12 @@ class Client extends EventEmitter {
         if (this._navigationHandler) return;
         const page = this.pupPage;
         const refresh = (url, sameDocument) => {
-            if (this._stopping || page !== this.pupPage) return;
+            if (
+                this._stopping ||
+                this._browserWatch?.signal.aborted ||
+                page !== this.pupPage
+            )
+                return;
             const isLogout =
                 new URL(url).searchParams.get('post_logout') === '1' ||
                 this.lastLoggedOut;
@@ -1686,6 +1773,9 @@ class Client extends EventEmitter {
     }
 
     async _closeBrowser() {
+        const pageClosed = this._browserWatch?.signal.reason === 'PAGE_CLOSED';
+        this._browserWatch?.dispose();
+        this._browserWatch = null;
         this._injectAbort?.abort();
         this._navigationRevision = (this._navigationRevision ?? 0) + 1;
         const browser = this.pupBrowser;
@@ -1707,7 +1797,8 @@ class Client extends EventEmitter {
         else {
             try {
                 const ownedPage = page ?? (await pendingPage);
-                if (ownedPage && !ownedPage.isClosed()) await ownedPage.close();
+                if (!pageClosed && ownedPage && !ownedPage.isClosed())
+                    await ownedPage.close();
             } finally {
                 browser.disconnect();
             }
@@ -1718,15 +1809,17 @@ class Client extends EventEmitter {
      * Logs out the client, closing the current session
      */
     async logout() {
+        const browser = this.pupBrowser;
         await this.pupPage.evaluate(() => {
             return window
                 .require('WAWebBackendEventBus')
                 .BackendEventBus.triggerLogout();
         });
-        await this.pupBrowser.close();
+        this._browserWatch?.dispose();
+        await browser.close();
 
         let maxDelay = 0;
-        while (this.pupBrowser.isConnected() && maxDelay < 10) {
+        while (browser.isConnected() && maxDelay < 10) {
             // waits a maximum of 1 second before calling the AuthStrategy
             await new Promise((resolve) => setTimeout(resolve, 100));
             maxDelay++;
